@@ -60,10 +60,11 @@ public:
 	// IGitSourceControlWorker interface
 	virtual FName GetName() const override;
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
-	// [DIVERGENCE] Publishes the optimistic Locked states, then starts the background lock, so a failure's correction lands after them
+	virtual bool DoesMutate() const override { return true; }
 	virtual bool UpdateStates() const override;
 
 private:
+	// [DIVERGENCE]
 	/** Non-zero when Execute registered a background lock that UpdateStates starts */
 	uint64 BackgroundLockTicket = 0;
 	FString BackgroundLockGitRoot;
@@ -80,6 +81,7 @@ public:
 	// IGitSourceControlWorker interface
 	virtual FName GetName() const override;
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
+	virtual bool DoesMutate() const override { return true; }
 };
 
 /** Add an untracked file to revision control (so only a subset of the git add command). */
@@ -89,7 +91,8 @@ public:
 	virtual ~FGitMarkForAddWorker() {}
 	// IGitSourceControlWorker interface
 	virtual FName GetName() const override;
-	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;;
+	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
+	virtual bool DoesMutate() const override { return true; }
 };
 
 /** Delete a file and remove it from revision control. */
@@ -100,6 +103,7 @@ public:
 	// IGitSourceControlWorker interface
 	virtual FName GetName() const override;
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
+	virtual bool DoesMutate() const override { return true; }
 };
 
 /** Revert any change to a file to its state on the local depot. */
@@ -110,6 +114,7 @@ public:
 	// IGitSourceControlWorker interface
 	virtual FName GetName() const override;
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
+	virtual bool DoesMutate() const override { return true; }
 };
 
 /** Git pull --rebase to update branch from its configured remote */
@@ -120,6 +125,7 @@ public:
 	// IGitSourceControlWorker interface
 	virtual FName GetName() const override;
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
+	virtual bool DoesMutate() const override { return true; }
 };
 
 /** Get revision control status of files on local working copy. */
@@ -138,6 +144,8 @@ public:
 
 	/** Map of filenames to history */
 	TMap<FString, TGitSourceControlHistory> Histories;
+		
+	uint32 LockStateGenerationAtIssue = 0;
 };
 
 /** Copy or Move operation on a single file */
@@ -148,6 +156,7 @@ public:
 	// IGitSourceControlWorker interface
 	virtual FName GetName() const override;
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
+	virtual bool DoesMutate() const override { return true; }
 };
 
 /** git add to mark a conflict as resolved */
@@ -157,6 +166,7 @@ public:
 	virtual ~FGitResolveWorker() {}
 	virtual FName GetName() const override;
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
+	virtual bool DoesMutate() const override { return true; }
 };
 
 /** Git push to publish branch for its configured remote */
@@ -167,6 +177,8 @@ public:
 	// IGitSourceControlWorker interface
 	virtual FName GetName() const override;
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
+	virtual bool UpdateStates() const override;
+	uint32 LockStateGenerationAtIssue = 0;
 };
 
 #if ENGINE_MAJOR_VERSION == 5
@@ -177,6 +189,7 @@ public:
 	// IGitSourceControlWorker interface
 	virtual FName GetName() const override;
 	virtual bool Execute(class FGitSourceControlCommand& InCommand) override;
+	virtual bool DoesMutate() const override { return true; }
 	virtual bool UpdateStates() const override;
 	
 	/** Temporary states for results */

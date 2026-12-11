@@ -13,11 +13,8 @@
 #include "GitSourceControlCommand.h"
 #include "GitSourceControlUtils.h"
 #include "GitSourceControlState.h"
-// [DIVERGENCE]
 #include "GitBackgroundLock.h"
 #include "GitSourceControlLog.h"
-// [END DIVERGENCE]
-#include "SourceControlHelpers.h"
 #include "Logging/MessageLog.h"
 #include "Misc/MessageDialog.h"
 #include "HAL/FileManager.h"
@@ -33,11 +30,22 @@
 
 #define LOCTEXT_NAMESPACE "GitSourceControl"
 
+/** True if a mutating command was issued or applied since the snapshot started; game thread only. */
+	static bool IsStatusSnapshotStale(uint32 LockStateGenerationAtIssue)
+	{
+		FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
+		if (Provider.LockStateGeneration.load() != LockStateGenerationAtIssue)
+		{
+			Provider.bRefreshAfterStaleState = true; // re-poll so the discarded files get fresh state
+			return true;
+		}
+		return false;
+	}
+
 bool FGitSourceControlWorker::UpdateStates() const
 {
 	return GitSourceControlUtils::UpdateCachedStates(States);
 }
-
 
 void ReconcileWorkerStateWithStatusUpdate(const TMap<FString, FGitSourceControlState>& UpdatedStates, TMap<const FString, FGitState>& States)
 {
@@ -212,7 +220,7 @@ bool FGitCheckOutWorker::Execute(FGitSourceControlCommand& InCommand)
 	return InCommand.bCommandSuccessful;
 }
 
-// [DIVERGENCE] Runs on the game thread once the command finished
+// Runs on the game thread once the command finished
 bool FGitCheckOutWorker::UpdateStates() const
 {
 	const bool bUpdated = FGitSourceControlWorker::UpdateStates();
@@ -222,7 +230,6 @@ bool FGitCheckOutWorker::UpdateStates() const
 	}
 	return bUpdated;
 }
-// [END DIVERGENCE]
 
 static FText ParseCommitResults(const TArray<FString>& InResults)
 {
@@ -248,15 +255,22 @@ bool FGitCheckInWorker::Execute(FGitSourceControlCommand& InCommand)
 	check(InCommand.Operation->GetName() == GetName());
 
 	TSharedRef<FCheckIn, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FCheckIn>(InCommand.Operation);
-
+		
+	FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
+	
+	//wait for background locks that are still running
+	if (InCommand.bUsingGitLfsLocking)
+	{
+		GitBackgroundLock::WaitForBackgroundLocks(
+			GitSourceControlUtils::RelativeFilenames(InCommand.Files, InCommand.PathToGitRoot));
+	}
+	
 	// make a temp file to place our commit message in
 	bool bDoCommit = InCommand.Files.Num() > 0;
 	const FText& CommitMsg = bDoCommit ? Operation->GetDescription() : EmptyCommitMsg;
 	FGitScopedTempFile CommitMsgFile(CommitMsg);
 	if (CommitMsgFile.GetFilename().Len() > 0)
 	{
-		FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
-
 		// Fetch so we can check if there are pending commits to pull.
 		bool success = GitSourceControlUtils::FetchRemote(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, false,
 			InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
@@ -796,6 +810,8 @@ FName FGitFetchWorker::GetName() const
 bool FGitFetchWorker::Execute(FGitSourceControlCommand& InCommand)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FGitFetchWorker::Execute);
+	
+	LockStateGenerationAtIssue = InCommand.LockStateGenerationAtIssue;
 
 	InCommand.bCommandSuccessful = GitSourceControlUtils::FetchRemote(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking,
 																	  InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
@@ -807,16 +823,33 @@ bool FGitFetchWorker::Execute(FGitSourceControlCommand& InCommand)
 	check(InCommand.Operation->GetName() == GetName());
 	TSharedRef<FGitFetch, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FGitFetch>(InCommand.Operation);
 
+	// A mutating operation cancels us when it starts. Skip the status refresh, it would be stale by the time it lands.
+	if (InCommand.IsCanceled())
+	{
+		InCommand.bCommandSuccessful = false;
+		return false;
+	}
+
 	if (Operation->bUpdateStatus)
 	{
 		// Now update the status of all our files
 		const TArray<FString> ProjectDirs = GitSourceControlUtils::GetSourceControlledAssetPaths();
 
 		TMap<FString, FGitSourceControlState> UpdatedStates;
+		
+		
 		GitSourceControlUtils::RefreshLocks(FGitSourceControlModule::GetEmptyStringArray(), InCommand.PathToRepositoryRoot, InCommand.PathToGitBinary, InCommand.ResultInfo.ErrorMessages, States);
 		InCommand.bCommandSuccessful = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking,
 																			  ProjectDirs, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
+		// The status was gathered while a mutating operation may have been running: drop it rather than
+		// stomp the mutation's results. This includes the lock states RefreshLocks() wrote into States.
+		if (InCommand.IsCanceled())
+		{
+			States.Empty();
+			InCommand.bCommandSuccessful = false;
+			return false;
+		}
 		if (InCommand.bCommandSuccessful)
 		{
 			ReconcileWorkerStateWithStatusUpdate(UpdatedStates, States);
@@ -824,6 +857,17 @@ bool FGitFetchWorker::Execute(FGitSourceControlCommand& InCommand)
 	}
 
 	return InCommand.bCommandSuccessful;
+}
+
+bool FGitFetchWorker::UpdateStates() const
+{
+	FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
+	if (!States.IsEmpty() && IsStatusSnapshotStale(LockStateGenerationAtIssue))
+	{
+		UE_LOG(LogSourceControl, Log, TEXT("Discarding status refresh: lock state changed while it was running"));
+		return false;
+	}
+	return GitSourceControlUtils::UpdateCachedStates(States);
 }
 
 FName FGitUpdateStatusWorker::GetName() const
@@ -836,6 +880,8 @@ bool FGitUpdateStatusWorker::Execute(FGitSourceControlCommand& InCommand)
 	TRACE_CPUPROFILER_EVENT_SCOPE(FGitUpdateStatusWorker::Execute);
 
 	check(InCommand.Operation->GetName() == GetName());
+	
+	LockStateGenerationAtIssue = InCommand.LockStateGenerationAtIssue;
 
 	TSharedRef<FUpdateStatus, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FUpdateStatus>(InCommand.Operation);
 
@@ -891,7 +937,16 @@ bool FGitUpdateStatusWorker::Execute(FGitSourceControlCommand& InCommand)
 
 bool FGitUpdateStatusWorker::UpdateStates() const
 {
-	bool bUpdated = GitSourceControlUtils::UpdateCachedStates(States);
+	// Drop file states captured before a mutation landed; history is still valid.
+	bool bUpdated = false;
+	if (!States.IsEmpty() && IsStatusSnapshotStale(LockStateGenerationAtIssue))
+	{
+		UE_LOG(LogSourceControl, Log, TEXT("Discarding UpdateStatus states: a mutating operation ran while it was in flight"));
+	}
+	else
+	{
+		bUpdated = GitSourceControlUtils::UpdateCachedStates(States);
+	}
 
 	FGitSourceControlModule& GitSourceControl = FModuleManager::GetModuleChecked<FGitSourceControlModule>( "GitSourceControl" );
 	FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
@@ -922,21 +977,20 @@ bool FGitCopyWorker::Execute(FGitSourceControlCommand& InCommand)
 	TRACE_CPUPROFILER_EVENT_SCOPE(FGitCopyWorker::Execute);
 
 	check(InCommand.Operation->GetName() == GetName());
-
-	// Copy or Move operation on a single file : Git does not need an explicit copy nor move,
-	// but after a Move the Editor create a redirector file with the old asset name that points to the new asset.
-	// The redirector needs to be committed with the new asset to perform a real rename.
-	// => the following is to "MarkForAdd" the redirector, but it still need to be committed by selecting the whole directory and "check-in"
-	InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(TEXT("add"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), InCommand.Files, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+	
+	const TSharedRef<FCopy, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FCopy>(InCommand.Operation);
+	// Use the copy operation Destination file since the InCommand.Files is the source assets that will already be in git (added or otherwise)
+	const TArray<FString> FilesToAdd = { FPaths::ConvertRelativePathToFull(Operation->GetDestination()) };
+	InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(TEXT("add"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), FilesToAdd, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 
 	if (InCommand.bCommandSuccessful)
 	{
-		GitSourceControlUtils::CollectNewStates(InCommand.Files, States, EFileState::Added, ETreeState::Staged);
+		GitSourceControlUtils::CollectNewStates(FilesToAdd, States, EFileState::Added, ETreeState::Staged);
 	}
 	else
 	{
 		TMap<FString, FGitSourceControlState> UpdatedStates;
-		const bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
+		const bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, FilesToAdd, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 		if (bSuccess)
 		{
@@ -1028,6 +1082,7 @@ bool FGitUpdateStagingWorker::UpdateStates() const
 {
 	return true;
 }
+
 #endif
 
 #undef LOCTEXT_NAMESPACE
