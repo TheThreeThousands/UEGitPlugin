@@ -36,15 +36,15 @@
 
 #include "Algo/RemoveIf.h"
 
-// [DIVERGENCE]
 #include "GitBackgroundLock.h"
 #include "GitServiceHttp.h"
+#include "GitSourceControlOperations.h"
 #define GIT_SYNC_LOOP_HAS_HTTP_THREAD_COMPLETION (ENGINE_MAJOR_VERSION > 5 || (ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 4))
 #if !GIT_SYNC_LOOP_HAS_HTTP_THREAD_COMPLETION
 #include "HttpManager.h"
 #include "HttpModule.h"
 #endif
-// [END DIVERGENCE]
+
 #include "UObject/Package.h"
 
 #define LOCTEXT_NAMESPACE "GitSourceControl"
@@ -65,9 +65,8 @@ void FGitSourceControlProvider::Init(bool bForceConnection)
 		CheckGitAvailability();
 	}
 
-	// [DIVERGENCE] Handles failed background locks on the game thread, and lets requests run again after a Close
+	// Handles failed background locks on the game thread, and lets requests run again after a Close
 	GitBackgroundLock::Start();
-	// [END DIVERGENCE]
 
 #if ENGINE_MAJOR_VERSION == 5
 	UPackage::PackageSavedWithContextEvent.AddStatic(&GitSourceControlUtils::UpdateFileStagingOnSaved);
@@ -297,6 +296,7 @@ void FGitSourceControlProvider::Close()
 	UserEmail.Empty();
 	if (Runner)
 	{
+		Runner->CancelCurrentRefresh(); 
 		delete Runner;
 		Runner = nullptr;
 	}
@@ -520,6 +520,19 @@ ECommandResult::Type FGitSourceControlProvider::Execute( const FSourceControlOpe
 	Command->Files = AbsoluteFiles;
 	Command->OperationCompleteDelegate = InOperationCompleteDelegate;
 
+	// A background refresh that started before this operation would land after it with a stale status snapshot,
+	// stomping our results. Cancel it and hold off new ones until this command's states have been applied.
+	if (Worker->DoesMutate())
+	{
+		++LockStateGeneration;
+		if (Runner != nullptr)
+		{
+			Runner->Pause();
+			Runner->CancelCurrentRefresh();
+			Command->bPausedBackgroundRefresh = true;
+		}
+	}
+	Command->LockStateGenerationAtIssue = LockStateGeneration.load();
 #if ENGINE_MAJOR_VERSION == 5
 	TSharedPtr<FGitSourceControlChangelist, ESPMode::ThreadSafe> ChangelistPtr = StaticCastSharedPtr<FGitSourceControlChangelist>(InChangelist);
 	Command->Changelist = ChangelistPtr ? ChangelistPtr.ToSharedRef().Get() : FGitSourceControlChangelist();
@@ -715,6 +728,18 @@ void FGitSourceControlProvider::OutputCommandMessages(const FGitSourceControlCom
 	}
 }
 
+void FGitSourceControlProvider::ResumeBackgroundRefresh(FGitSourceControlCommand& InCommand)
+{
+	if (InCommand.bPausedBackgroundRefresh)
+	{
+		InCommand.bPausedBackgroundRefresh = false;
+		if (Runner)
+		{
+			Runner->Resume();
+		}
+	}
+}
+
 void FGitSourceControlProvider::UpdateRepositoryStatus(const class FGitSourceControlCommand& InCommand)
 {
 	// For all operations running UpdateStatus, get Commit information:
@@ -756,23 +781,31 @@ void FGitSourceControlProvider::Tick()
 			// Remove command from the queue
 			CommandQueue.RemoveAt(CommandIndex);
 
+			// Cancelled commands may hold stale states (e.g. a background refresh cancelled by a mutating operation), so don't apply them
 			if (!Command.IsCanceled())
 			{
 				// Update repository status on UpdateStatus operations
 				UpdateRepositoryStatus(Command);
-			}
 
-			// let command update the states of any files
-			bStatesUpdated |= Command.Worker->UpdateStates();
+				// let command update the states of any files
+				bStatesUpdated |= Command.Worker->UpdateStates();
+			}
+			// Snapshots taken before this point predate the mutation's results.
+			if (Command.Worker->DoesMutate())
+			{
+				++LockStateGeneration;
+			}
 
 			// dump any messages to output log
 			OutputCommandMessages(Command);
 
-			// run the completion delegate callback if we have one bound
-			if (!Command.IsCanceled())
+			// run the completion delegate callback if we have one bound, unless a cancelled synchronous command already did
+			if (!Command.bResultsReturned)
 			{
 				Command.ReturnResults();
 			}
+
+			ResumeBackgroundRefresh(Command);
 
 			// commands that are left in the array during a tick need to be deleted
 			if(Command.bAutoDelete)
@@ -785,7 +818,7 @@ void FGitSourceControlProvider::Tick()
 			// of the command queue (which can happen in the completion delegate)
 			break;
 		}
-		else if (Command.bCancelled)
+		else if (Command.bCancelled && !Command.bAutoDelete)
 		{
 			// If this was a synchronous command, set it free so that it will be deleted automatically
 			// when its (still running) thread finally finishes
@@ -799,6 +832,13 @@ void FGitSourceControlProvider::Tick()
 	if (bStatesUpdated)
 	{
 		OnSourceControlStateChanged.Broadcast();
+	}
+	if (bRefreshAfterStaleState)
+	{
+		if (TryStartBackgroundRefresh())
+		{
+			bRefreshAfterStaleState = false;
+		}
 	}
 }
 
@@ -933,7 +973,9 @@ ECommandResult::Type FGitSourceControlProvider::IssueCommand(FGitSourceControlCo
 		OutputCommandMessages(InCommand);
 
 		// Callback now if present. When asynchronous, this callback gets called from Tick().
-		return InCommand.ReturnResults();
+		const ECommandResult::Type Result = InCommand.ReturnResults();
+		ResumeBackgroundRefresh(InCommand);
+		return Result;
 	}
 }
 
@@ -1042,6 +1084,19 @@ int32 FGitSourceControlProvider::GetStateBranchIndex(const FString& StateBranchN
 	}
 
 	return GetStatusBranchHierarchyIndex(StateBranchName);
+}
+// guard against the runner being deleted, which only the provider can do
+bool FGitSourceControlProvider::TryStartBackgroundRefresh()
+{
+	return Runner && Runner->TryStartRefresh();
+}
+
+void FGitSourceControlProvider::OnBackgroundRefreshComplete(const FSourceControlOperationRef& InOperation, ECommandResult::Type InResult)
+{
+	if (Runner)
+	{
+		Runner->OnSourceControlOperationComplete(InOperation, InResult);
+	}
 }
 
 #undef LOCTEXT_NAMESPACE

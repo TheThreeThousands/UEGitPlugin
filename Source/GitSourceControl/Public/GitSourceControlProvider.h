@@ -56,6 +56,8 @@ public:
 	virtual bool QueryStateBranchConfig(const FString& ConfigSrc, const FString& ConfigDest) override;
 	virtual void RegisterStateBranches(const TArray<FString>& BranchNames, const FString& ContentRootIn) override;
 	virtual int32 GetStateBranchIndex(const FString& BranchName) const override;
+	bool TryStartBackgroundRefresh(); // make the provider initiate the runner so it can check that runner still exists
+	void OnBackgroundRefreshComplete(const FSourceControlOperationRef& InOperation, ECommandResult::Type InResult); // make the provider initiate the runner so it can check that runner still exists
 	virtual ECommandResult::Type GetState( const TArray<FString>& InFiles, TArray<FSourceControlStateRef>& OutState, EStateCacheUsage::Type InStateCacheUsage ) override;
 #if ENGINE_MAJOR_VERSION >= 5
     virtual ECommandResult::Type GetState(const TArray<FSourceControlChangelistRef>& InChangelists, TArray<FSourceControlChangelistStateRef>& OutState, EStateCacheUsage::Type InStateCacheUsage) override;
@@ -239,7 +241,9 @@ public:
 
 #if ENGINE_MAJOR_VERSION >= 5
 	uint32 TicksUntilNextForcedUpdate = 0;
-#endif
+#endif 
+	std::atomic<uint32> LockStateGeneration{0};
+	bool bRefreshAfterStaleState = false; // game thread only
 
 private:
 	/** Is git binary found and working. */
@@ -274,6 +278,9 @@ private:
 
 	/** Update repository status on Connect and UpdateStatus operations */
 	void UpdateRepositoryStatus(const class FGitSourceControlCommand& InCommand);
+
+	/** Release the background refresh pause taken by a mutating command, once it has finished and its states are applied */
+	void ResumeBackgroundRefresh(class FGitSourceControlCommand& InCommand);
 
 	/** Path to the root of the Unreal revision control repository: usually the ProjectDir */
 	FString PathToRepositoryRoot;
@@ -333,4 +340,6 @@ private:
 	TArray<FString> StatusBranchNamePatternsInternal;
 		
 	class FGitSourceControlRunner* Runner = nullptr;
+	
+	
 };
